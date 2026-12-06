@@ -5,15 +5,17 @@ final class Database {
     private let handle: OpaquePointer
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(url: URL) throws {
+    init(url: URL, readOnly: Bool = false) throws {
         var handle: OpaquePointer?
-        let result = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil)
+        let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE
+        let result = sqlite3_open_v2(url.path, &handle, flags, nil)
         guard result == SQLITE_OK, let handle else {
             sqlite3_close(handle)
             throw RAGError.message("Could not open index at \(url.path)")
         }
         self.handle = handle
         sqlite3_busy_timeout(handle, 5_000)
+        guard !readOnly else { return }
         try run("PRAGMA journal_mode=WAL")
         try run("PRAGMA foreign_keys=ON")
         try run("""
@@ -28,8 +30,15 @@ final class Database {
                 page INTEGER NOT NULL, text TEXT NOT NULL, vector BLOB
             )
             """)
+        try run("""
+            CREATE TABLE IF NOT EXISTS ocr_pages (
+                document INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE,
+                page INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(document, page)
+            )
+            """)
         try run("CREATE INDEX IF NOT EXISTS passage_document ON passages(document)")
         try run("CREATE VIRTUAL TABLE IF NOT EXISTS keywords USING fts5(text, content='passages', content_rowid='id')")
+        try run("CREATE VIRTUAL TABLE IF NOT EXISTS keyword_vocabulary USING fts5vocab(keywords, 'row')")
         try run("""
             CREATE TRIGGER IF NOT EXISTS passage_insert AFTER INSERT ON passages BEGIN
                 INSERT INTO keywords(rowid, text) VALUES(new.id, new.text);

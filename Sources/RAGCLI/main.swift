@@ -34,11 +34,11 @@ struct CLI {
                 }
                 guard arguments.count <= 1 else { throw RAGError.message("Specify one PDF folder") }
                 let folder = arguments.first.map { URL(fileURLWithPath: $0) } ?? LibraryIndex.defaultFolder
-                let report = try await index.index(folder: folder, limit: limit) { done, total in
+                let report = try await index.index(folder: folder, limit: limit, progress: { done, total in
                     if done.isMultiple(of: 25) || done == total {
                         FileHandle.standardError.write(Data("Scanned \(done)/\(total) PDFs\n".utf8))
                     }
-                }
+                })
                 print(report.summary)
                 for issue in report.issues { print(issue) }
             case "search", "ask":

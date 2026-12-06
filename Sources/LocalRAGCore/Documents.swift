@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import Vision
 import NaturalLanguage
 import PDFKit
 import Accelerate
@@ -18,20 +20,85 @@ struct ExtractedPassage: Sendable {
 }
 
 enum Documents {
-    static func extract(_ url: URL) throws -> [ExtractedPassage] {
+    static func hasEmbeddedText(_ url: URL) -> Bool? {
+        autoreleasepool {
+            guard let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 else {
+                return nil
+            }
+            return (0..<document.pageCount).contains { index in
+                document.page(at: index)?.string?.contains { !$0.isWhitespace } == true
+            }
+        }
+    }
+
+    static func extract(
+        _ url: URL, savedOCR: [Int: String], improveOCR: Bool,
+        progress: (Int, Int) -> Void
+    ) async throws -> (chunks: [ExtractedPassage], ocr: [Int: String], failures: [Int]) {
         guard let document = PDFDocument(data: try Data(contentsOf: url)), !document.isLocked else {
             throw RAGError.message("PDF could not be opened")
         }
-        return (0..<document.pageCount).flatMap { index -> [ExtractedPassage] in
-            let words = (document.page(at: index)?.string ?? "").split(whereSeparator: \.isWhitespace)
-            return stride(from: 0, to: words.count, by: 150).compactMap { start in
-                guard start == 0 || start + 30 < words.count else { return nil }
-                return ExtractedPassage(
-                    page: index + 1,
-                    text: words[start..<min(start + 180, words.count)].joined(separator: " ")
-                )
+        var ocr = savedOCR
+        var failures: [Int] = []
+        var recognized = 0
+        var chunks: [ExtractedPassage] = []
+        for index in 0..<document.pageCount {
+            try Task.checkCancellation()
+            let number = index + 1
+            guard let page = document.page(at: index) else {
+                throw RAGError.message("PDF page \(number) could not be opened")
+            }
+            let embedded = page.string ?? ""
+            if improveOCR {
+                do {
+                    let image = try render(page)
+                    let results = try await RecognizeDocumentsRequest().perform(on: image)
+                    let text = results.map { $0.document.text.transcript }.joined(separator: "\n")
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        ocr[number] = text
+                        recognized += 1
+                    } else if !embedded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        failures.append(number)
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    failures.append(number)
+                }
+                progress(number, document.pageCount)
+            }
+            let words = (ocr[number] ?? embedded).split(whereSeparator: \.isWhitespace)
+            for start in stride(from: 0, to: words.count, by: 150) where start == 0 || start + 30 < words.count {
+                chunks.append(ExtractedPassage(
+                    page: number, text: words[start..<min(start + 180, words.count)].joined(separator: " ")
+                ))
             }
         }
+        if improveOCR && recognized == 0 {
+            throw RAGError.message("OCR recovered no text on \(document.pageCount) pages")
+        }
+        return (chunks, ocr, failures)
+    }
+
+    private static func render(_ page: PDFPage) throws -> CGImage {
+        let bounds = page.bounds(for: .cropBox)
+        let scale = min(250.0 / 72, 3200 / max(bounds.width, bounds.height))
+        let rotated = page.rotation % 180 != 0
+        let width = ceil((rotated ? bounds.height : bounds.width) * scale)
+        let height = ceil((rotated ? bounds.width : bounds.height) * scale)
+        guard width.isFinite, height.isFinite, width > 0, height > 0,
+              let source = page.pageRef,
+              let context = CGContext(data: nil, width: Int(width), height: Int(height), bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw RAGError.message("PDF page could not be rendered")
+        }
+        let area = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(area)
+        context.concatenate(source.getDrawingTransform(.cropBox, rect: area, rotate: 0, preserveAspectRatio: true))
+        context.drawPDFPage(source)
+        guard let image = context.makeImage() else { throw RAGError.message("PDF page image is unavailable") }
+        return image
     }
 }
 

@@ -5,9 +5,21 @@ import LocalRAGCore
 
 @main
 struct LocalRAGApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup("Alexandria") { LibraryView() }
             .defaultSize(width: 940, height: 660)
+    }
+}
+
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        if let url = Bundle.main.url(forResource: "Alexandria", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url) {
+            NSApp.applicationIconImage = icon
+        }
     }
 }
 
@@ -20,15 +32,28 @@ private enum Palette {
 private struct LibraryView: View {
     @State private var folder = LibraryIndex.defaultFolder
     @State private var query = ""
-    @State private var answer = ""
+    @State private var conversation: [Turn] = []
+
+    private struct Turn: Identifiable {
+        let id = UUID()
+        let question: String
+        let answer: String
+        let sources: [Passage]
+    }
     @State private var passages: [Passage] = []
     @State private var selected: Int64?
     @State private var status = ""
     @State private var busy = false
     @State private var pickingFolder = false
+    @State private var pickingIndex = false
+    @AppStorage("activeIndexPath") private var activeIndexPath = ""
     @State private var index: LibraryIndex?
     @State private var issues: [String] = []
     @State private var showingIssues = false
+    @State private var showingBooks = false
+    @State private var indexTask: Task<Void, Never>?
+    @State private var indexRunID: UUID?
+    @State private var bookRevision = 0
 
     var body: some View {
         HSplitView {
@@ -54,7 +79,11 @@ private struct LibraryView: View {
                     .textSelection(.enabled)
                 Button("Choose Folder…") { pickingFolder = true }
                     .disabled(busy)
-                Button("Update Index", action: buildIndex)
+                Button("Browse Books…") { showingBooks = true }
+                    .disabled(busy)
+                Button("Update Index") { buildIndex() }
+                    .disabled(busy)
+                Button("Import Index…") { pickingIndex = true }
                     .disabled(busy)
                 if busy { ProgressView().controlSize(.small) }
                 Text(status).font(.callout).foregroundStyle(Palette.ivory.opacity(0.8)).textSelection(.enabled)
@@ -85,7 +114,7 @@ private struct LibraryView: View {
             .environment(\.colorScheme, .dark)
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    TextField("Ask a question about your PDFs", text: $query)
+                    TextField(conversation.isEmpty ? "Ask a question about your PDFs" : "Ask a follow-up question", text: $query)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit(ask)
                     Button("Ask", action: ask)
@@ -94,15 +123,37 @@ private struct LibraryView: View {
                         .keyboardShortcut(.return, modifiers: [.command])
                         .disabled(busy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                if !answer.isEmpty {
-                    ScrollView {
-                        Text(answer)
-                            .font(.system(.body, design: .serif))
-                            .lineSpacing(5)
+                if !conversation.isEmpty {
+                    Button("New Conversation", action: clearConversation)
+                        .disabled(busy)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 20) {
+                                ForEach(conversation) { turn in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(turn.question).font(.headline)
+                                        Text(turn.answer)
+                                            .font(.system(.body, design: .serif))
+                                            .lineSpacing(5)
+                                        if !turn.sources.isEmpty {
+                                            Button("Show Sources (\(turn.sources.count))") {
+                                                selected = nil
+                                                passages = turn.sources
+                                            }
+                                            .disabled(busy)
+                                        }
+                                    }
+                                    .textSelection(.enabled)
+                                    .id(turn.id)
+                                }
+                            }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        }
+                        .onChange(of: conversation.last?.id) { _, id in
+                            if let id { proxy.scrollTo(id, anchor: .bottom) }
+                        }
                     }
-                    .frame(maxHeight: selected == nil ? .infinity : 180)
+                    .frame(maxHeight: selected == nil ? .infinity : 210)
                 }
                 if let passage = passages.first(where: { $0.id == selected }) {
                     Divider()
@@ -125,13 +176,17 @@ private struct LibraryView: View {
         .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
             do {
                 folder = try result.get()
-                passages = []
-                selected = nil
-                answer = ""
+                clearConversation()
                 issues = []
-                status = ""
             }
             catch { status = error.localizedDescription }
+        }
+        .fileImporter(isPresented: $pickingIndex, allowedContentTypes: [.item], onCompletion: importIndex)
+        .sheet(isPresented: $showingBooks) {
+            BookBrowser(rootName: folder.lastPathComponent, busy: busy, status: status, issues: issues, revision: bookRevision,
+                        load: { try await getIndex().books(in: folder) },
+                        run: { mode, selection in buildIndex(mode: mode, selection: selection) },
+                        cancel: { indexTask?.cancel() })
         }
         .sheet(isPresented: $showingIssues) {
             VStack(alignment: .leading) {
@@ -147,33 +202,85 @@ private struct LibraryView: View {
 
     private func getIndex() throws -> LibraryIndex {
         if let index { return index }
-        let opened = try LibraryIndex()
+        let url = activeIndexPath.isEmpty ? LibraryIndex.defaultDatabase : URL(fileURLWithPath: activeIndexPath)
+        let opened = try LibraryIndex(databaseURL: url)
         index = opened
         return opened
     }
 
-    private func buildIndex() {
+    private func importIndex(_ result: Result<URL, Error>) {
         guard !busy else { return }
         busy = true
-        issues = []
-        status = "Scanning PDFs…"
+        status = "Importing index…"
         let currentFolder = folder
         Task {
             defer { busy = false }
             do {
-                let report = try await getIndex().index(folder: currentFolder) { done, total in
-                    if done.isMultiple(of: 10) {
+                let source = try result.get()
+                let accessing = source.startAccessingSecurityScopedResource()
+                defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+                let destination = try await LibraryIndex.importIndex(from: source, for: currentFolder)
+                let imported = try LibraryIndex(databaseURL: destination)
+                let count = try await imported.documentCount(in: currentFolder)
+                index = imported
+                activeIndexPath = destination.path
+                clearConversation()
+                issues = []
+                status = "\(count) PDFs ready"
+            } catch {
+                status = error.localizedDescription
+            }
+        }
+    }
+
+    private func buildIndex(mode: IndexMode = .missing, selection: Set<URL>? = nil) {
+        guard !busy else { return }
+        busy = true
+        issues = []
+        status = selection == nil ? "Scanning PDFs…" : "Preparing selected PDFs…"
+        let currentFolder = folder
+        let runID = UUID()
+        indexRunID = runID
+        indexTask = Task {
+            defer {
+                indexRunID = nil
+                indexTask = nil
+                busy = false
+                bookRevision += 1
+            }
+            do {
+                let report = try await getIndex().index(
+                    folder: currentFolder, mode: mode, selection: selection,
+                    pageProgress: { file, page, total in
                         Task { @MainActor in
-                            if busy { status = "Scanned \(done) of \(total) PDFs" }
+                            guard indexRunID == runID else { return }
+                            status = "OCR: \(file.lastPathComponent) · page \(page) of \(total)"
+                        }
+                    }
+                ) { done, total in
+                    if selection != nil || done.isMultiple(of: 10) || done == total {
+                        Task { @MainActor in
+                            guard indexRunID == runID else { return }
+                            status = "Processed \(done) of \(total) PDFs"
                         }
                     }
                 }
                 issues = report.issues
                 status = report.summary
+            } catch is CancellationError {
+                status = "Indexing cancelled. Completed books are available."
             } catch {
                 status = error.localizedDescription
             }
         }
+    }
+
+    private func clearConversation() {
+        conversation = []
+        query = ""
+        passages = []
+        selected = nil
+        status = ""
     }
 
     private func ask() {
@@ -181,17 +288,35 @@ private struct LibraryView: View {
         guard !busy, !question.isEmpty else { return }
         busy = true
         selected = nil
-        answer = ""
-        passages = []
+        let previousTurns = Array(conversation.suffix(3))
+        let earlierQuestions = previousTurns.map { String($0.question.prefix(250)) }
+        let searchQuery = ([question] + earlierQuestions.reversed()).joined(separator: " ")
+        let context = previousTurns.map {
+            "Earlier question: \(String($0.question.prefix(250)))\nEarlier reply: \(String($0.answer.prefix(350)))"
+        }.joined(separator: "\n\n")
         status = "Searching…"
         Task {
             defer { busy = false }
             do {
-                let matches = try await getIndex().search(question, folder: folder)
+                let current = try getIndex()
+                guard try await current.documentCount(in: folder) > 0 else {
+                    status = "This folder has no indexed PDFs. Choose Update Index or Import Index."
+                    return
+                }
+                let matches = try await current.search(searchQuery, folder: folder)
                 passages = matches
+                query = ""
                 status = "Generating on this Mac…"
-                answer = try await Answers.generate(question: question, passages: matches)
-                status = "\(matches.count) source pages"
+                let reply: String
+                do {
+                    reply = try await Answers.generate(question: question, passages: matches, conversationContext: context)
+                    status = "\(matches.count) source pages"
+                } catch {
+                    let sourceNote = matches.isEmpty ? "" : "\n\nYou can still open the retrieved pages and excerpts."
+                    reply = error.localizedDescription + sourceNote
+                    status = matches.isEmpty ? "Answer unavailable" : "\(matches.count) source pages available"
+                }
+                conversation.append(Turn(question: question, answer: reply, sources: matches))
             } catch {
                 status = error.localizedDescription
             }
