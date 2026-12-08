@@ -9,6 +9,11 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 644 Resources/Alexandria.icns "$app/Contents/Resources/Alexandria.icns"
 install -m 755 "$binary_dir/LocalRAG" "$app/Contents/MacOS/LocalRAG"
 cp Scripts/Info.plist "$app/Contents/Info.plist"
+Companion/HandyOCR/build.sh
+mkdir -p "$app/Contents/Helpers"
+ditto --noextattr Companion/HandyOCR/HandyOCR.app "$app/Contents/Helpers/HandyOCR.app"
+xattr -cr "$app/Contents/Helpers/HandyOCR.app"
+codesign --verify --strict "$app/Contents/Helpers/HandyOCR.app"
 xattr -dr com.apple.FinderInfo "$app" 2>/dev/null || true
 codesign --force --sign - "$app"
 xattr -dr com.apple.FinderInfo "$app" 2>/dev/null || true

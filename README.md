@@ -28,3 +28,7 @@ swift build --product rag
 ```
 
 Pass `--db /absolute/local/path.sqlite` before the command to use a separate validation index. Search displays excerpts even when answer generation is unavailable.
+
+## HandyOCR
+
+From Browse Books, select a PDF and use **Open In → HandyOCR** to open the bundled OCR reviewer. Work on a writable local copy if the original is on a read-only share. In HandyOCR, **Improve OCR** creates an searchable layer preview in sentence case, and **Save** writes that layer and records the processed pages inside the PDF. Alexandria uses the embedded HandyOCR text when indexing, can recognize blank pages locally, and labels the book **OCR by HandyOCR**. **Update Index** picks up edited HandyOCR PDFs even if they were already indexed. **Improve OCR and Index** explicitly runs a fresh Alexandria OCR pass without writing to the PDF.

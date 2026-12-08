@@ -191,9 +191,9 @@ struct BookBrowser: View {
                     Text(book.indexed ? "Indexed" : "Not indexed")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(book.improvedOCR ? "OCR improved" : (book.hasSearchableText.map {
+                    Text(book.handyOCR ? "OCR by HandyOCR" : (book.improvedOCR ? "OCR improved" : (book.hasSearchableText.map {
                         $0 ? "Searchable text" : "No searchable text"
-                    } ?? "Text status unavailable"))
+                    } ?? "Text status unavailable")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -224,6 +224,18 @@ struct BookBrowser: View {
     @ViewBuilder
     private func openActions(_ urls: [URL]) -> some View {
         if let first = urls.first {
+            let companion = Bundle.main.bundleURL.appending(path: "Contents/Helpers/HandyOCR.app")
+            if urls.count == 1, FileManager.default.fileExists(atPath: companion.path) {
+                Button("HandyOCR") {
+                    Task {
+                        do {
+                            _ = try await NSWorkspace.shared.open([first], withApplicationAt: companion, configuration: .init())
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+            }
             Button("Default PDF App") {
                 let failed = urls.filter { !NSWorkspace.shared.open($0) }
                 if !failed.isEmpty {

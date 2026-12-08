@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import HandyOCRHandoff
 import Vision
 import NaturalLanguage
 import PDFKit
@@ -20,14 +21,20 @@ struct ExtractedPassage: Sendable {
 }
 
 enum Documents {
-    static func hasEmbeddedText(_ url: URL) -> Bool? {
+    static func textStatus(_ url: URL) -> (searchable: Bool?, handyOCR: Bool) {
         autoreleasepool {
             guard let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 else {
-                return nil
+                return (nil, false)
             }
-            return (0..<document.pageCount).contains { index in
-                document.page(at: index)?.string?.contains { !$0.isWhitespace } == true
+            let marked = HandyOCRRecord.pages(in: document)
+            var searchable = false
+            for number in 1...document.pageCount {
+                if document.page(at: number - 1)?.string?.contains(where: { !$0.isWhitespace }) == true {
+                    searchable = true
+                    if marked.contains(number) { return (true, true) }
+                }
             }
+            return (searchable, false)
         }
     }
 
@@ -38,6 +45,7 @@ enum Documents {
         guard let document = PDFDocument(data: try Data(contentsOf: url)), !document.isLocked else {
             throw RAGError.message("PDF could not be opened")
         }
+        let handyOCRPages = HandyOCRRecord.pages(in: document)
         var ocr = savedOCR
         var failures: [Int] = []
         var recognized = 0
@@ -49,7 +57,10 @@ enum Documents {
                 throw RAGError.message("PDF page \(number) could not be opened")
             }
             let embedded = page.string ?? ""
-            if improveOCR {
+            let hasEmbedded = embedded.contains { !$0.isWhitespace }
+            let useHandyOCR = handyOCRPages.contains(number) && hasEmbedded && !improveOCR
+            if useHandyOCR { ocr.removeValue(forKey: number) }
+            if improveOCR || (!handyOCRPages.isEmpty && !hasEmbedded && ocr[number] == nil) {
                 do {
                     let image = try render(page)
                     let results = try await RecognizeDocumentsRequest().perform(on: image)

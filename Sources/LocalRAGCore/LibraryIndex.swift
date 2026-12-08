@@ -24,6 +24,7 @@ public struct LibraryBook: Identifiable, Sendable {
     public let indexed: Bool
     public let hasSearchableText: Bool?
     public let improvedOCR: Bool
+    public let handyOCR: Bool
     public var id: URL { url }
 }
 
@@ -59,9 +60,10 @@ public actor LibraryIndex {
         try pdfs(in: root, keys: fileKeys).map { file in
             try Task.checkCancellation()
             let improved = indexed[file.path]
+            let status = Documents.textStatus(file)
             return LibraryBook(url: file, indexed: improved != nil,
-                               hasSearchableText: improved == nil ? Documents.hasEmbeddedText(file) : true,
-                               improvedOCR: improved == true)
+                               hasSearchableText: improved == nil ? status.searchable : true,
+                               improvedOCR: improved == true || status.handyOCR, handyOCR: status.handyOCR)
         }
     }
 
@@ -203,8 +205,11 @@ public actor LibraryIndex {
         var count: Int?
         switch mode {
         case .missing:
-            try database.run("SELECT chunks FROM documents WHERE path=?", [.text(file.path)]) {
-                count = Int(sqlite3_column_int64($0, 0))
+            try database.run("SELECT chunks, size, modified FROM documents WHERE path=?", [.text(file.path)]) {
+                let unchanged = sqlite3_column_int64($0, 1) == size && sqlite3_column_double($0, 2) == modified
+                if unchanged || !Documents.textStatus(file).handyOCR {
+                    count = Int(sqlite3_column_int64($0, 0))
+                }
             }
         case .changed:
             try database.run("SELECT chunks FROM documents WHERE path=? AND size=? AND modified=?",

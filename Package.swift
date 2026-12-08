@@ -10,8 +10,10 @@ let package = Package(
     ],
     targets: [
         .systemLibrary(name: "CSQLite"),
-        .target(name: "LocalRAGCore", dependencies: ["CSQLite"]),
+        .target(name: "HandyOCRHandoff", path: "Companion/Handoff"),
+        .target(name: "LocalRAGCore", dependencies: ["CSQLite", "HandyOCRHandoff"]),
         .executableTarget(name: "RAGCLI", dependencies: ["LocalRAGCore"]),
-        .executableTarget(name: "LocalRAGApp", dependencies: ["LocalRAGCore"])
+        .executableTarget(name: "LocalRAGApp", dependencies: ["LocalRAGCore"]),
+        .testTarget(name: "LocalRAGCoreTests", dependencies: ["LocalRAGCore", "HandyOCRHandoff"])
     ]
 )
